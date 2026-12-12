@@ -154,6 +154,19 @@ def smi_get_device_memory_total(dev, type="VRAM"):
         return -1
 
 
+def smi_get_device_vram_info(dev):
+    """Return amd-smi VRAM info for GPU dev, or None if unavailable.
+
+    The dict has the raw int 'vram_type' (e.g. 22 = GDDR6, 13 = DDR5) and the
+    'vram_vendor' string (e.g. 'SAMSUNG', 'UNKNOWN').
+    """
+    try:
+        return amdsmi.amdsmi_get_gpu_vram_info(_handles[dev])
+    except AmdSmiLibraryException as e:
+        logging.debug("smi_get_device_vram_info(%d) failed: %s", dev, e)
+        return None
+
+
 def smi_get_device_memory_reserved_pages(dev):
     """Return reserved/bad memory pages info for GPU dev, or -1 if unsupported."""
     try:

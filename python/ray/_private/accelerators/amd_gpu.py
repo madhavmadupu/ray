@@ -29,6 +29,24 @@ amd_product_dict = {
     "0x679B": "AMD-Radeon-HD-7900",
 }
 
+# amd-smi vram_type values of dedicated VRAM: HBM..HBM4 (1-6), GDDR1..GDDR7 (17-23).
+# Compared as raw ints: AmdSmiVramType has no member for some values (e.g. 13 = DDR5)
+# and raises ValueError on exactly the integrated GPUs we need to detect.
+_DISCRETE_VRAM_TYPES = frozenset([1, 2, 3, 4, 5, 6, 17, 18, 19, 20, 21, 22, 23])
+
+
+def _is_integrated_gpu(vram_info) -> bool:
+    """True if the GPU uses system memory: a non-dedicated VRAM type and no VRAM
+    vendor (there are no VRAM chips). Unknown info counts as discrete."""
+    if not vram_info:
+        return False
+    vendor = str(vram_info.get("vram_vendor", "")).strip().upper()
+    return vram_info.get("vram_type") not in _DISCRETE_VRAM_TYPES and vendor in (
+        "",
+        "UNKNOWN",
+        "N/A",
+    )
+
 
 class AMDGPUAcceleratorManager(AcceleratorManager):
     """AMD GPU accelerators."""
@@ -56,7 +74,12 @@ class AMDGPUAcceleratorManager(AcceleratorManager):
         )
 
         if amd_visible_devices is None:
-            return None
+            # On a node that mixes integrated and discrete GPUs, expose only the
+            # discrete ones, as if HIP_VISIBLE_DEVICES listed them.
+            all_indices, usable = AMDGPUAcceleratorManager._get_usable_device_indices()
+            if usable is None or len(usable) == len(all_indices):
+                return None
+            return [str(i) for i in usable]
 
         if amd_visible_devices == "":
             return []
@@ -68,22 +91,45 @@ class AMDGPUAcceleratorManager(AcceleratorManager):
 
     @staticmethod
     def get_current_node_num_accelerators() -> int:
-        import ray._private.thirdparty.pyamdsmi as pyamdsmi
+        _, usable = AMDGPUAcceleratorManager._get_usable_device_indices()
+        return len(usable or [])
 
-        num_gpus = 0
+    @staticmethod
+    def _get_usable_device_indices() -> Tuple[List[int], Optional[List[int]]]:
+        """Return (all amd-smi device indices, indices Ray should use).
+
+        Integrated GPUs are skipped when the node also has a discrete GPU, so
+        num_gpus=1 work never lands on, e.g., a Ryzen iGPU next to a Radeon card.
+        A node with only integrated GPUs (APU, Strix Halo) keeps all of them.
+        The usable list is None if amd-smi is unavailable.
+        """
+        import ray._private.thirdparty.pyamdsmi as pyamdsmi
 
         try:
             pyamdsmi.smi_initialize()
-            num_gpus = pyamdsmi.smi_get_device_count()
+            all_indices = list(range(pyamdsmi.smi_get_device_count()))
+            usable = [
+                i
+                for i in all_indices
+                if not _is_integrated_gpu(pyamdsmi.smi_get_device_vram_info(i))
+            ]
         except Exception:
-            pass
+            return [], None
         finally:
             try:
                 pyamdsmi.smi_shutdown()
             except Exception:
                 pass
 
-        return num_gpus
+        if usable and len(usable) < len(all_indices):
+            # debug, not info: this runs at node start and once per worker.
+            logger.debug(
+                "Ignoring integrated AMD GPU(s) %s because the node has discrete "
+                "GPU(s) %s. Set HIP_VISIBLE_DEVICES to override.",
+                sorted(set(all_indices) - set(usable)),
+                usable,
+            )
+        return all_indices, usable or all_indices
 
     @staticmethod
     def get_current_node_accelerator_type() -> Optional[str]:
@@ -124,7 +170,8 @@ class AMDGPUAcceleratorManager(AcceleratorManager):
 
     @staticmethod
     def _get_amd_device_ids() -> List[str]:
-        """Get the list of GPUs IDs
+        """Get the list of GPU IDs of the usable GPUs (integrated GPUs are
+        skipped next to discrete ones, see _get_usable_device_indices).
         Example:
             On a node with 2x MI210 GPUs
             pyamdsmi library python bindings
@@ -134,11 +181,14 @@ class AMDGPUAcceleratorManager(AcceleratorManager):
         """
         import ray._private.thirdparty.pyamdsmi as pyamdsmi
 
+        _, usable = AMDGPUAcceleratorManager._get_usable_device_indices()
+        if usable is None:
+            return None
+
         device_ids = []
         try:
             pyamdsmi.smi_initialize()
-            num_devices = pyamdsmi.smi_get_device_count()
-            for i in range(num_devices):
+            for i in usable:
                 did = pyamdsmi.smi_get_device_id(i)
                 if did >= 0:
                     device_ids.append(hex(did))
@@ -146,7 +196,7 @@ class AMDGPUAcceleratorManager(AcceleratorManager):
             return None
         finally:
             try:
-                pyamdsmi.pyamdsmi_shutdown()
+                pyamdsmi.smi_shutdown()
             except Exception:
                 pass
 
